@@ -1,78 +1,58 @@
 name: Build Aseprite (Windows)
 
-# Put this file at .github/workflows/build-aseprite.yml in your repo,
-# then go to Actions > "Build Aseprite (Windows)" > Run workflow.
+# Place at .github/workflows/build_and_release.yaml
+# Actions > "Build Aseprite (Windows)" > Run workflow
+# Leave "tag" empty to build the latest code from aseprite/aseprite.
 
 on:
   workflow_dispatch:
     inputs:
-      ref:
-        description: "Aseprite branch or tag (main, v1.3.14, ...)"
-        default: "main"
-        type: string
-      build_type:
-        description: "CMake build type"
-        default: "RelWithDebInfo"
-        type: choice
-        options: [RelWithDebInfo, Release, Debug]
-      skia_tag:
-        description: "Skia release tag (empty = auto-detect from INSTALL.md)"
+      tag:
+        description: "Aseprite tag to build (e.g. v1.3.14). Empty = latest code"
         default: ""
+        required: false
         type: string
-      extra_cmake:
-        description: "Extra cmake arguments"
-        default: "-DENABLE_UPDATER=OFF -DENABLE_NEWS=OFF"
-        type: string
-      portable:
-        description: "Portable mode (aseprite.ini next to exe)"
-        default: true
-        type: boolean
-      publish_release:
-        description: "Also publish a GitHub Release with the zip"
-        default: false
-        type: boolean
-  schedule:
-    - cron: "0 3 * * 1"   # every Monday 03:00 UTC, builds latest main. Delete to disable.
 
 permissions:
-  contents: write   # needed only for publish_release
+  contents: write
 
 env:
-  REF: ${{ inputs.ref || 'main' }}
-  BUILD_TYPE: ${{ inputs.build_type || 'RelWithDebInfo' }}
-  SKIA_TAG: ${{ inputs.skia_tag || '' }}
-  EXTRA_CMAKE: ${{ github.event_name == 'schedule' && '-DENABLE_UPDATER=OFF -DENABLE_NEWS=OFF' || inputs.extra_cmake }}
-  PORTABLE: ${{ github.event_name == 'schedule' && 'true' || inputs.portable }}
+  # Run JavaScript actions on Node 24 (fixes the "Node.js 20 is deprecated" warning)
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
   build:
-    runs-on: windows-2022   # VS 2022 + Windows SDK preinstalled
+    runs-on: windows-2022
     timeout-minutes: 90
     steps:
       - name: Checkout Aseprite
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: aseprite/aseprite
-          ref: ${{ env.REF }}
+          # empty ref = default branch (latest) of the original repo
+          ref: ${{ inputs.tag }}
           submodules: recursive
           path: aseprite
 
-      - name: Get commit info
+      - name: Commit info
         id: info
         shell: pwsh
         run: |
           Set-Location aseprite
           $sha = (git rev-parse --short HEAD).Trim()
-          $safeRef = "${{ env.REF }}" -replace '[^A-Za-z0-9._-]', '_'
+          $tag = "${{ inputs.tag }}"
+          if (-not $tag) { $tag = "latest" }
+          $tag = $tag -replace '[^A-Za-z0-9._-]', '_'
           "sha=$sha" >> $env:GITHUB_OUTPUT
-          "name=aseprite-$safeRef-$sha-win64" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "name=aseprite-$tag-$sha-win64" >> $env:GITHUB_OUTPUT
 
-      - name: Set up MSVC environment
+      - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Ensure CMake and Ninja
+      - name: Ensure Ninja and CMake
         shell: pwsh
         run: |
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
@@ -80,22 +60,24 @@ jobs:
           cmake --version
           ninja --version
 
-      - name: Resolve Skia version
+      - name: Detect Skia version
         id: skia
         shell: pwsh
         run: |
-          $tag = "${{ env.SKIA_TAG }}"
-          if (-not $tag) {
-            $t = Get-Content -Raw aseprite/INSTALL.md
-            if ($t -match 'aseprite/skia/releases/(?:tag|download)/(m\d+-[0-9a-f]+)') { $tag = $Matches[1] }
+          # Read the Skia version this exact source expects; pick the highest "mNNN" mentioned.
+          $text = Get-Content -Raw aseprite/INSTALL.md
+          $found = [regex]::Matches($text, 'aseprite/skia/releases/(?:tag|download)/(m(\d+)-[0-9a-f]+)')
+          $tag = $null
+          if ($found.Count -gt 0) {
+            $tag = ($found | Sort-Object { [int]$_.Groups[2].Value } -Descending | Select-Object -First 1).Groups[1].Value
           }
-          if (-not $tag) { $tag = "m124-08a5439a6b"; Write-Warning "Could not detect Skia version, falling back to $tag" }
+          if (-not $tag) { $tag = "m124-08a5439a6b"; Write-Warning "Could not detect Skia version, using $tag" }
           Write-Host "Skia: $tag"
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
       - name: Cache Skia
         id: skia-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: deps/skia
           key: skia-win-x64-${{ steps.skia.outputs.tag }}
@@ -109,20 +91,31 @@ jobs:
           New-Item -ItemType Directory -Force deps/skia | Out-Null
           Invoke-WebRequest $url -OutFile skia.zip
           Expand-Archive skia.zip -DestinationPath deps/skia -Force
-          if (-not (Test-Path deps/skia/out/Release-x64/skia.lib)) { throw "skia.lib not found after extraction" }
+          if (-not (Test-Path deps/skia/out/Release-x64/skia.lib)) {
+            Get-ChildItem -Recurse deps/skia -Filter skia.lib | Select-Object FullName
+            throw "skia.lib not found at deps/skia/out/Release-x64"
+          }
 
       - name: Configure
         shell: pwsh
         run: |
-          $skia = "$env:GITHUB_WORKSPACE/deps/skia" -replace '\\','/'
-          cmake -S aseprite -B aseprite/build -G Ninja `
-            -DCMAKE_BUILD_TYPE=$env:BUILD_TYPE `
-            -DLAF_BACKEND=skia `
-            -DSKIA_DIR="$skia" `
-            -DSKIA_LIBRARY_DIR="$skia/out/Release-x64" `
-            -DSKIA_LIBRARY="$skia/out/Release-x64/skia.lib" `
-            $env:EXTRA_CMAKE.Split(' ', [StringSplitOptions]::RemoveEmptyEntries)
+          $skia = ("$env:GITHUB_WORKSPACE/deps/skia") -replace '\\','/'
+          # Build the argument list as plain strings so PowerShell never mangles -D...=$var
+          $cmakeArgs = @(
+            '-S', 'aseprite',
+            '-B', 'aseprite/build',
+            '-G', 'Ninja',
+            '-DCMAKE_BUILD_TYPE=RelWithDebInfo',
+            '-DLAF_BACKEND=skia',
+            ('-DSKIA_DIR=' + $skia),
+            ('-DSKIA_LIBRARY_DIR=' + $skia + '/out/Release-x64'),
+            ('-DSKIA_LIBRARY=' + $skia + '/out/Release-x64/skia.lib')
+          )
+          Write-Host "cmake $($cmakeArgs -join ' ')"
+          & cmake @cmakeArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Sanity check: the build type must be a real value, not a literal variable name
+          if (Select-String -Path aseprite/build/CMakeCache.txt -Pattern 'CMAKE_BUILD_TYPE:STRING=\$') { throw "Bad CMAKE_BUILD_TYPE in cache" }
 
       - name: Build
         shell: pwsh
@@ -136,20 +129,17 @@ jobs:
           $out = "${{ steps.info.outputs.name }}"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item -Recurse -Force aseprite/build/bin/* $out/
-          if ("${{ env.PORTABLE }}" -eq "true") { New-Item -ItemType File -Force "$out/aseprite.ini" | Out-Null }
           Compress-Archive -Path "$out/*" -DestinationPath "$out.zip" -Force
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: ${{ steps.info.outputs.name }}
           path: ${{ steps.info.outputs.name }}.zip
-          retention-days: 30
 
       - name: Publish release
-        if: ${{ inputs.publish_release == true }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ steps.info.outputs.sha }}
-          name: Aseprite ${{ env.REF }} (${{ steps.info.outputs.sha }})
+          tag_name: build-${{ steps.info.outputs.tag }}-${{ steps.info.outputs.sha }}
+          name: Aseprite ${{ steps.info.outputs.tag }} (${{ steps.info.outputs.sha }})
           files: ${{ steps.info.outputs.name }}.zip
